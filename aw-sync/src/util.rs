@@ -931,9 +931,7 @@ pub fn scan_sync_dir(
                 for file in files {
                     let fp = file.path();
                     if fp.is_dir() && !is_dot_dir(&fp) {
-                        if let Err(e) = fs::read_dir(&fp) {
-                            entries.push(unreadable_dir(fp, &e));
-                        }
+                        probe_dir_listing(fs::read_dir(&fp), &fp, &mut entries);
                     } else if fp.is_file()
                         && fp.extension().unwrap_or_else(|| OsStr::new("")) == "db"
                         && !remote_paths.contains(&fp)
@@ -1025,6 +1023,25 @@ fn unreadable_dir(path: PathBuf, err: &std::io::Error) -> SyncDirEntry {
         hostname_folder: None,
         device_id: None,
         not_visible_to_daemon: Some(format!("cannot read directory: {err}")),
+    }
+}
+
+/// Check a known device directory without duplicating its discovered databases.
+fn probe_dir_listing<T>(
+    listing: std::io::Result<impl IntoIterator<Item = std::io::Result<T>>>,
+    dir: &Path,
+    entries: &mut Vec<SyncDirEntry>,
+) {
+    match listing {
+        Ok(items) => {
+            for item in items {
+                if let Err(e) = item {
+                    entries.push(unreadable_dir(dir.to_path_buf(), &e));
+                    break;
+                }
+            }
+        }
+        Err(e) => entries.push(unreadable_dir(dir.to_path_buf(), &e)),
     }
 }
 
@@ -1287,12 +1304,22 @@ pub fn pull_discovery_warnings(
     } else {
         // With no remotes, the full scan above already includes read errors.
         // A successful partial pull must not hide directories we could not scan.
-        for entry in scan.iter().filter(|e| {
-            e.not_visible_to_daemon
-                .as_deref()
-                .is_some_and(|reason| reason.starts_with("cannot read directory:"))
-        }) {
-            lines.push(entry.diagnostic_line());
+        let unreadable: Vec<_> = scan
+            .iter()
+            .filter(|e| {
+                e.not_visible_to_daemon
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with("cannot read directory:"))
+            })
+            .collect();
+        if !unreadable.is_empty() {
+            lines.push(format!(
+                "Could not scan {} directory(s); peers there may have been skipped:",
+                unreadable.len()
+            ));
+            for entry in unreadable {
+                lines.push(entry.diagnostic_line());
+            }
         }
         if !missed.is_empty() {
             lines.push(format!(
@@ -1599,6 +1626,42 @@ mod scan_tests {
     }
 
     #[test]
+    fn known_device_probe_reports_open_and_iteration_errors_without_duplicating_peers() {
+        let dir = PathBuf::from("host-a/dev-x");
+        let mut entries = Vec::new();
+        let items: Vec<std::io::Result<i32>> = vec![
+            Ok(1),
+            Err(std::io::Error::from(std::io::ErrorKind::Other)),
+            Ok(2),
+        ];
+        probe_dir_listing(Ok(items), &dir, &mut entries);
+        assert_eq!(entries.len(), 1, "mid-listing error must be visible");
+        assert_eq!(entries[0].path, dir);
+        assert!(entries[0]
+            .not_visible_to_daemon
+            .as_deref()
+            .unwrap()
+            .starts_with("cannot read directory:"));
+
+        entries.clear();
+        probe_dir_listing(Ok(vec![Ok(1), Ok(2)]), &dir, &mut entries);
+        assert!(
+            entries.is_empty(),
+            "readable peers are already listed by discovery"
+        );
+
+        probe_dir_listing::<i32>(
+            Err::<Vec<std::io::Result<i32>>, _>(std::io::Error::from(
+                std::io::ErrorKind::PermissionDenied,
+            )),
+            &dir,
+            &mut entries,
+        );
+        assert_eq!(entries.len(), 1, "open error must remain visible");
+        assert_eq!(entries[0].path, dir);
+    }
+
+    #[test]
     fn take_dir_listing_records_iteration_error_and_keeps_the_prefix() {
         // Mid-listing EIO/ESTALE is what `.flatten()` used to swallow, after
         // which classify_top_dir reported "directory with no database".
@@ -1679,6 +1742,11 @@ mod scan_tests {
                 assert!(diagnostics[0].contains("cannot read directory"));
             }
         }
+        assert_eq!(
+            partial_pull.first().map(String::as_str),
+            Some("Could not scan 3 directory(s); peers there may have been skipped:"),
+            "partial pull needs a heading for its read errors: {partial_pull:?}"
+        );
         assert!(
             !partial_pull
                 .iter()
