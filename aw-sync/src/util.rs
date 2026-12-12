@@ -1220,7 +1220,7 @@ pub fn format_bytes(n: u64) -> String {
     }
 }
 
-/// Warn-lines for a pull that found no remotes, or that missed classified peers.
+/// Warn-lines for a pull that found no remotes, missed peers, or could not scan directories.
 ///
 /// `local_device_id` is `None` when the local server was not contacted
 /// (`pull_all` must not `get_info()` — that call has a 120s HTTP timeout).
@@ -1284,13 +1284,24 @@ pub fn pull_discovery_warnings(
                 lines.push(entry.diagnostic_line());
             }
         }
-    } else if !missed.is_empty() {
-        lines.push(format!(
-            "Found {} peer db(s) that pull did not select:",
-            missed.len()
-        ));
-        for entry in missed {
+    } else {
+        // With no remotes, the full scan above already includes read errors.
+        // A successful partial pull must not hide directories we could not scan.
+        for entry in scan.iter().filter(|e| {
+            e.not_visible_to_daemon
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("cannot read directory:"))
+        }) {
             lines.push(entry.diagnostic_line());
+        }
+        if !missed.is_empty() {
+            lines.push(format!(
+                "Found {} peer db(s) that pull did not select:",
+                missed.len()
+            ));
+            for entry in missed {
+                lines.push(entry.diagnostic_line());
+            }
         }
     }
 
@@ -1639,6 +1650,8 @@ mod scan_tests {
         }
 
         let res = scan_sync_dir(&root, None);
+        let partial_pull = pull_discovery_warnings(&root, None, std::slice::from_ref(&good));
+        let empty_pull = pull_discovery_warnings(&root, None, &[]);
 
         for dir in [&locked_top, &locked_sub, &locked_known] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1657,7 +1670,21 @@ mod scan_tests {
             assert!(entry.db_path.is_none());
             let reason = entry.not_visible_to_daemon.as_deref().unwrap_or("");
             assert!(reason.starts_with("cannot read directory"), "{reason}");
+            for warnings in [&partial_pull, &empty_pull] {
+                let diagnostics: Vec<_> = warnings
+                    .iter()
+                    .filter(|line| line.contains(dir.to_str().unwrap()))
+                    .collect();
+                assert_eq!(diagnostics.len(), 1, "{dir:?}: {warnings:?}");
+                assert!(diagnostics[0].contains("cannot read directory"));
+            }
         }
+        assert!(
+            !partial_pull
+                .iter()
+                .any(|line| line.contains(good.to_str().unwrap())),
+            "selected peer must not be reported as missed: {partial_pull:?}"
+        );
     }
 
     #[test]
