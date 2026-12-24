@@ -107,6 +107,9 @@ Available options:
 
 By default, the server allows requests from:
 - The server's own origin (`http://127.0.0.1:<port>`, `http://localhost:<port>`)
+- The web UI the server itself delivered, opened by IP address (e.g.
+  `http://192.168.1.50:5600` when `address = "0.0.0.0"`). Opened by a host
+  name, add that origin to `cors`.
 - The official Chrome extension (`chrome-extension://nglaklhklhcoonedhgnpgddginnjdadi`)
 - All Firefox extensions (`moz-extension://.*`)
 
