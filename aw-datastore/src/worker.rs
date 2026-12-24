@@ -493,6 +493,16 @@ impl DatastoreWorker {
             }
         };
 
+        // SQLite opens a file it may not write read-only without an error, and
+        // then every write fails. That is no database to record into.
+        if !read_only
+            && conn
+                .is_readonly("main")
+                .expect("Failed to query whether the database is read-only")
+        {
+            panic!("Failed to open datastore: no permission to write the database file");
+        }
+
         // System SQLite may default to foreign keys off; match the bundled build
         // explicitly before opening any transaction.
         conn.pragma_update(None, "foreign_keys", true)
@@ -1206,6 +1216,16 @@ impl Datastore {
                 "Failed to receive response, datastore worker died while handling request: {e:?}"
             ))
         })?
+    }
+
+    /// Wait until the worker has opened the database (migrations and legacy
+    /// import included). Returns `false` if it died doing so, which leaves a
+    /// datastore that fails every request. A worker that answers with an error
+    /// is alive.
+    pub fn wait_until_open(&self) -> bool {
+        self.requester
+            .request(Command::GetBuckets())
+            .is_ok_and(|receiver| receiver.collect().is_ok())
     }
 
     pub fn create_bucket(&self, bucket: &Bucket) -> Result<(), DatastoreError> {
