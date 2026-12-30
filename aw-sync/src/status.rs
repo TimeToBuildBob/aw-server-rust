@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::error::Error;
 use std::io::{self, Write};
+use std::path::Path;
 
 use aw_client_rust::blocking::AwClient;
 use aw_models::Bucket;
@@ -235,6 +236,32 @@ fn format_inspect(info: &DbInspect, imported_origins: &HashSet<String>) -> Strin
     s
 }
 
+/// What the user can do about their own damaged `db`, without losing a `test.db`
+/// that is kept next to `sync.db` for them to look at.
+fn own_damage_advice(db: &Path, damage: &str) -> String {
+    if db.ends_with("test.db") && db.with_file_name("sync.db").exists() {
+        return format!(
+            "the old sync file {} is damaged ({damage}). This device writes to the sync.db next \
+             to it, so syncing doesn't need the old file; it is only kept for you to look at",
+            db.display()
+        );
+    }
+    // Without `sync.db`, the next push would take over a `test.db` left here.
+    let keep_legacy = if db.ends_with("sync.db") && db.with_file_name("test.db").exists() {
+        "move test.db out of the sync folder, together with test.db-wal and test.db-shm if they \
+         exist (left there, the next push would write to it), then "
+    } else {
+        ""
+    };
+    format!(
+        "this device's own sync file {} is damaged ({damage}). A pass that fails to write it \
+         moves it aside and starts a new one; to repair it now, stop aw-sync, {keep_legacy}delete \
+         the file and its -wal and -shm files, and the next push writes a new one from the local \
+         database",
+        db.display()
+    )
+}
+
 /// This device's own file is damaged, or was: nothing else tells the user why
 /// the other devices don't get anything new, or what the extra file is.
 fn own_damage_warnings(
@@ -261,13 +288,7 @@ fn own_damage_warnings(
             // before it writes, so damage deep in pages the push never touches
             // does not fail it and no pass moves the file aside. Say what the
             // user can do instead of promising a repair that may never come.
-            warnings.push(format!(
-                "this device's own sync file {} is damaged ({damage}). A pass that fails to \
-                 write it moves it aside and starts a new one; to repair it now, stop aw-sync \
-                 and delete the file, and the next push writes a new one from the local \
-                 database",
-                db.display()
-            ));
+            warnings.push(own_damage_advice(db, &damage));
         }
     }
     for copy in own_dirs.into_iter().flat_map(damaged_copies) {
@@ -819,6 +840,86 @@ mod tests {
 
         std::fs::remove_file(&damaged_copies(&own_dir)[0]).unwrap();
         assert!(warnings().is_empty());
+    }
+
+    /// Follows the advice for a damaged `sync.db` next to a kept `test.db`, up to
+    /// the file the next push opens.
+    #[test]
+    fn repair_advice_keeps_a_legacy_test_db() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own_dir = tmp.path().join("sync/dev-me");
+        let kept_dir = tmp.path().join("kept");
+        std::fs::create_dir_all(&own_dir).unwrap();
+        std::fs::create_dir_all(&kept_dir).unwrap();
+
+        // A real legacy database with a committed row that is still in its WAL.
+        let source = tmp.path().join("source.db");
+        let conn = rusqlite::Connection::open(&source).unwrap();
+        conn.pragma_update(None, "journal_mode", "WAL").unwrap();
+        conn.execute_batch("CREATE TABLE old (x); INSERT INTO old VALUES (42);")
+            .unwrap();
+        let legacy_files = ["test.db", "test.db-wal", "test.db-shm"];
+        for (from, to) in ["source.db", "source.db-wal", "source.db-shm"]
+            .iter()
+            .zip(legacy_files)
+        {
+            std::fs::copy(tmp.path().join(from), own_dir.join(to)).unwrap();
+        }
+        drop(conn);
+        let read = |dir: &Path| legacy_files.map(|name| std::fs::read(dir.join(name)).unwrap());
+        let before = read(&own_dir);
+        assert!(!before[1].is_empty(), "the row must still be in the WAL");
+
+        let sync_db = own_dir.join("sync.db");
+        std::fs::write(&sync_db, [7; 9000]).unwrap();
+        std::fs::write(own_dir.join("sync.db-wal"), [7; 100]).unwrap();
+        let damage = aw_datastore::find_damage(sync_db.to_str().unwrap(), true)
+            .unwrap()
+            .expect("9000 bytes of 7 is no database");
+
+        let advice = own_damage_advice(&sync_db, &damage);
+        let moving = advice.find("move test.db out of the sync folder");
+        let deleting = advice.find("delete the file and its -wal and -shm files");
+        assert!(moving.is_some() && moving < deleting, "{advice}");
+        for name in legacy_files {
+            assert!(advice.contains(name), "{name}: {advice}");
+            std::fs::rename(own_dir.join(name), kept_dir.join(name)).unwrap();
+        }
+        std::fs::remove_file(&sync_db).unwrap();
+        std::fs::remove_file(own_dir.join("sync.db-wal")).unwrap();
+
+        let ds = crate::sync::setup_local_remote(&tmp.path().join("sync"), "dev-me").unwrap();
+        assert!(ds.get_buckets().unwrap().is_empty());
+        ds.close();
+        assert!(sync_db.exists(), "the push writes a new sync.db");
+        assert_eq!(read(&kept_dir), before, "the kept copy must not change");
+        let kept = rusqlite::Connection::open(kept_dir.join("test.db")).unwrap();
+        let row: i64 = kept
+            .query_row("SELECT x FROM old", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(row, 42);
+    }
+
+    #[test]
+    fn repair_advice_names_test_db_only_when_it_is_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sync_db = tmp.path().join("sync.db");
+        let legacy = tmp.path().join("test.db");
+        std::fs::write(&sync_db, "x").unwrap();
+        let alone = own_damage_advice(&sync_db, "broken");
+        assert!(!alone.contains("test.db"), "{alone}");
+        assert!(alone.contains("stop aw-sync, delete the file"), "{alone}");
+
+        // The damaged file is the kept one: deleting it repairs nothing.
+        std::fs::write(&legacy, "x").unwrap();
+        let kept = own_damage_advice(&legacy, "broken");
+        assert!(!kept.contains("delete"), "{kept}");
+
+        // Without `sync.db` the next push uses `test.db`, so it is the one to replace.
+        std::fs::remove_file(&sync_db).unwrap();
+        let only_legacy = own_damage_advice(&legacy, "broken");
+        assert!(only_legacy.contains("delete the file"), "{only_legacy}");
+        assert!(!only_legacy.contains("move test.db"), "{only_legacy}");
     }
 
     #[test]

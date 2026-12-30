@@ -708,7 +708,10 @@ fn sync_dir_error(path: &Path, err: &dyn Error) -> String {
     }
 }
 
-fn setup_local_remote(path: &Path, device_id: &str) -> Result<Datastore, Box<dyn Error>> {
+pub(crate) fn setup_local_remote(
+    path: &Path,
+    device_id: &str,
+) -> Result<Datastore, Box<dyn Error>> {
     // FIXME: Don't run twice if already exists
     fs::create_dir_all(path)?;
 
